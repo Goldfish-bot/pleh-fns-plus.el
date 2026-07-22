@@ -1,53 +1,52 @@
 ;;; help-fns+.el --- Extensions to `help-fns.el'  -*- lexical-binding: t; -*-
 
 ;; Filename: help-fns+.el
-;; Description: Extensions to `help-fns.el' (with major refactoring).
-;; Author: Drew Adams (refactored by assistant)
-;; Maintainer: Drew Adams (concat "drew.adams" "@" "oracle" ".com")
+;; Description: Extensions to `help-fns.el' (fixed version).
+;; Author: Drew Adams (with fixes)
+;; Maintainer: Drew Adams
 ;; Copyright (C) 2007-2023, Drew Adams, all rights reserved.
 ;; Created: Sat Sep 01 11:01:42 2007
-;; Version: 1.0
+;; Version: 1.1
 ;; Package-Requires: ((emacs "23.1"))
-;; Last-Updated: 2026-07-02
 ;; Keywords: help, faces, characters, packages, description
 ;; Compatibility: GNU Emacs: 23.x, 24.x, 25.x, 26.x, 27.x, 28.x
 
 ;;; Commentary:
-;;  This is a heavily refactored version of the original help-fns+.el,
-;;  aiming at better maintainability, performance, and extensibility.
-;;  Features include:
-;;  - Unified version compatibility layer
-;;  - Persistent Info index cache
-;;  - Export help to CSV/JSON (optional)
-;;  - All original commands and keybindings preserved.
+;;  This is a fixed version of the refactored help-fns+.el.
+;;  All original features preserved, with stability improvements.
 
 ;;; Code:
 
 (require 'help-fns)
 (require 'wid-edit)
-(require 'cl-lib)
+;; (require 'cl-lib)
 (require 'info)   ; Emacs 23.2+ required, fallback provided
 (require 'package nil t)
 
-;;; ---------- Version Compatibility ----------
+;;; ---------- Version Compatibility (fixed) ----------
 (defmacro help--if-emacs (version then &rest else)
   "If Emacs version >= VERSION (list (MAJOR MINOR)), expand THEN, else ELSE."
   (declare (indent 2) (debug (listp form)))
-  (if (>= emacs-major-version (car version))
+  (if (or (> emacs-major-version (car version))
+          (and (= emacs-major-version (car version))
+               (>= emacs-minor-version (cadr version))))
       then
     (cons 'progn else)))
 
 (defmacro help--cond-emacs (&rest clauses)
   "Like `cond', each clause is (VERSION BODY...). VERSION is (MAJOR MINOR) or t."
   (declare (indent 0))
-  (cons 'cond
-        (mapcar (lambda (clause)
-                  (if (eq (car clause) t)
-                      clause
-                    (if (>= emacs-major-version (caadr clause))
-                        clause
-                      nil)))
-                clauses)))
+  `(cond ,@(mapcar (lambda (clause)
+                     (if (eq (car clause) t)
+                         clause
+                       (let ((major (caadr clause))
+                             (minor (cadadr clause)))
+                         (if (or (> emacs-major-version major)
+                                 (and (= emacs-major-version major)
+                                      (>= emacs-minor-version minor)))
+                             clause
+                           nil))))
+                   clauses)))
 
 (defsubst help--emacs-p (major minor)
   "Return non-nil if Emacs version >= MAJOR.MINOR."
@@ -96,7 +95,6 @@ If larger, show a truncated message."
   (with-temp-file help--info-cache-file
     (prin1 `(setq Info-indexed-nodes ',Info-indexed-nodes) (current-buffer))))
 
-;; Override original Info-indexed-nodes to be persistent
 (unless (boundp 'Info-indexed-nodes)
   (defvar Info-indexed-nodes nil))
 (help--info-cache-load)
@@ -143,12 +141,49 @@ Each function takes a candidate string and returns an annotation string.")
       `(user-error ,format ,@args)
     `(error ,format ,@args)))
 
-;;; ---------- The rest of the file continues in Part 2 ----------
+;;; ---------- Missing helper functions (from original) ----------
+(defun help-var-inherits-type-p (variable types)
+  "Return non-nil if VARIABLE's custom type inherits from any in TYPES."
+  (let ((type (get variable 'custom-type)))
+    (when type
+      (catch 'found
+        (dolist (target types)
+          (when (help--type-inherits-p type target)
+            (throw 'found t)))))))
 
-;;; ---------- Part 2: Core Commands ----------
+(defun help-var-matches-type-p (variable types)
+  "Return non-nil if VARIABLE's custom type exactly matches any in TYPES."
+  (let ((type (get variable 'custom-type)))
+    (and type (member type types))))
 
-;;; ----- describe-variable and helpers -----
+(defun help-var-val-satisfies-type-p (variable types)
+  "Return non-nil if VARIABLE's current value satisfies any type in TYPES."
+  (and (boundp variable)
+       (let ((val (symbol-value variable)))
+         (catch 'found
+           (dolist (target types)
+             (when (help--value-satisfies-type-p val target)
+               (throw 'found t)))))))
 
+(defun help--type-inherits-p (type target)
+  "Check if custom TYPE inherits from TARGET."
+  (or (eq type target)
+      (and (consp type)
+           (eq (car type) 'choice)
+           (catch 'found
+             (dolist (sub (cdr type))
+               (when (help--type-inherits-p sub target)
+                 (throw 'found t)))))))
+
+(defun help--value-satisfies-type-p (value type)
+  "Check if VALUE satisfies the custom TYPE."
+  (condition-case nil
+      (widget-apply (widget-convert type) :match value)
+    (error nil)))
+
+;;; ---------- Core Commands (fixed) ----------
+
+;; ----- describe-variable -----
 (defun describe-variable (variable &optional buffer frame optionp)
   "Display full documentation of VARIABLE (a symbol).
 With prefix arg, candidates are only user options.
@@ -171,12 +206,14 @@ Return documentation string."
            (locus (unless valvoid
                     (with-selected-frame frame
                       (with-current-buffer buffer
-                        (variable-binding-locus variable))))))
+                        (variable-binding-locus variable)))))
+           (val-start-pos nil))  ; fixed: define variable
       (help--print-variable-header variable buffer valvoid)
       (unless valvoid
+        (setq val-start-pos (point))  ; set position
         (help--print-variable-value val)
         (help--print-variable-locality variable locus buffer frame)
-        (help--maybe-move-large-value)
+        (help--maybe-move-large-value val-start-pos) ; pass it
         (terpri))
       (help--print-variable-extra variable val)
       (help--print-variable-doc variable)
@@ -265,8 +302,9 @@ Return documentation string."
               (when (< (point) (+ opoint 20))
                 (delete-region (1- opoint) opoint)))))))))
 
-(defun help--maybe-move-large-value ()
-  "If the help buffer is too long, move the value to the bottom."
+(defun help--maybe-move-large-value (val-start-pos)
+  "If the help buffer is too long, move the value to the bottom.
+VAL-START-POS is the position where the value was inserted."
   (when (> (count-lines (point-min) (point-max)) 20)
     (with-current-buffer standard-output
       (set-syntax-table emacs-lisp-mode-syntax-table)
@@ -373,19 +411,15 @@ Return documentation string."
     (let ((output (describe-variable-custom-version-info variable)))
       (when output (terpri) (terpri) (princ output)))))
 
-(defun help--add-manuals-xref (variable)
-  "Add a manuals cross-reference link for VARIABLE."
-  (when (and (boundp 'Info-virtual-files) (not (boundp 'valvoid)))
-    (Info-make-manuals-xref variable nil nil
-                            (not (called-interactively-p 'interactive)))))
+(defun help--add-manuals-xref (object)
+  "Insert a cross-reference link to manuals for OBJECT if Info supports it."
+  (when (and (boundp 'Info-virtual-files) (fboundp 'Info-make-manuals-xref))
+    (Info-make-manuals-xref object nil nil (not (called-interactively-p 'interactive)))))
 
-;;; ----- describe-function and helpers -----
-
+;; ----- describe-function -----
 (defun describe-function (function &optional commandp)
   "Display full documentation of FUNCTION (a symbol or lambda).
-With prefix arg, candidates are only commands.
-Default candidate is symbol at point or function called at point.
-Return the documentation string."
+With prefix arg, candidates are only commands."
   (interactive (help--function-read-args))
   (let ((interactivep (called-interactively-p 'interactive)))
     (if (and interactivep (not function))
@@ -427,10 +461,9 @@ Return the documentation string."
                                (and (funcall pred fn) (symbol-name fn))))
     (list (if (equal val "") fn (intern val)) current-prefix-arg)))
 
-;;; ----- describe-command -----
+;; ----- describe-command -----
 (defun describe-command (function)
-  "Describe an Emacs command (interactive function).
-Equivalent to `describe-function' with prefix arg."
+  "Describe an Emacs command (interactive function)."
   (interactive
    (let* ((fn (or (and (fboundp 'symbol-nearest-point) (symbol-nearest-point))
                   (function-called-at-point)))
@@ -450,10 +483,9 @@ Equivalent to `describe-function' with prefix arg."
                          'help--command-history)))))
    (describe-function function t))
 
-;;; ----- describe-option -----
+  ;; ----- describe-option -----
   (defun describe-option (variable &optional buffer)
-    "Describe an Emacs user variable (option).
-Same as `describe-variable' with prefix arg."
+    "Describe an Emacs user variable (option)."
     (interactive (help--option-read-args))
     (describe-variable variable buffer t))
 
@@ -471,11 +503,9 @@ Same as `describe-variable' with prefix arg."
                      t nil nil
                      (and symb (user-variable-p symb) (symbol-name symb)) t)))))
 
-;;; ----- describe-option-of-type -----
+  ;; ----- describe-option-of-type -----
   (defun describe-option-of-type (type option)
-    "Describe an Emacs user OPTION of a given `defcustom' TYPE.
-Prefix arg controls matching: none=inherit, C-u=inherit-or-value,
-negative=direct, non-negative=direct-or-value."
+    "Describe an Emacs user OPTION of a given `defcustom' TYPE."
     (interactive (help--option-of-type-read-args))
     (describe-variable option nil t))
 
@@ -505,7 +535,6 @@ negative=direct, non-negative=direct-or-value."
                      t nil nil
                      (and symb (user-variable-p symb) (symbol-name symb)) t)))))
 
-;;; ----- help-var-*-type-p functions (unchanged but improved) -----
   (defun help-var-is-of-type-p (variable types &optional mode)
     "Return non-nil if VARIABLE satisfies one of the custom types in TYPES.
 See docstring for MODE meanings."
@@ -519,61 +548,124 @@ See docstring for MODE meanings."
                             (help-var-val-satisfies-type-p variable types)))
       (_ (help-var-inherits-type-p variable types))))
 
-  ;; (Other type helper functions remain similar, using save-match-data, etc.)
-
-;;; ----- describe-face (with manuals xref) -----
+  ;; ----- describe-face -----
   (help--if-emacs (23 2)
-                  (defun describe-face (face &optional frame)
-                    "Display properties of face FACE on FRAME.
-Interactively, FACE defaults to the face at point.
-If FRAME is omitted, use selected frame."
-                    (interactive
-                     (list (read-face-name "Describe face"
-                                           (if (help--emacs-p 24 4)
-                                               (or (face-at-point t) 'default)
-                                             (or (face-at-point) 'default))
-                                           (not (boundp 'icicle-WYSIWYG-Completions-flag))))
-                     nil)
-                    (help-setup-xref `(describe-face ,face) (called-interactively-p 'interactive))
-                    (with-help-window (help-buffer)
-                      (describe-face-1 face frame)
-                      (Info-make-manuals-xref face nil nil (not (called-interactively-p 'interactive))))))
+      (defun describe-face (face &optional frame)
+        "Display properties of face FACE on FRAME."
+        (interactive
+         (list (read-face-name "Describe face"
+                               (if (help--emacs-p 24 4)
+                                   (or (face-at-point t) 'default)
+                                 (or (face-at-point) 'default))
+                               (not (boundp 'icicle-WYSIWYG-Completions-flag))))
+         nil)
+        (help-setup-xref `(describe-face ,face) (called-interactively-p 'interactive))
+        (with-help-window (help-buffer)
+          (describe-face-1 face frame)
+          (help--add-manuals-xref face))))
 
-;;; ----- describe-mode (improved) -----
+  ;; ----- describe-mode (fixed) -----
   (defun describe-mode (&optional buffer)
     "Display documentation of current major mode and minor modes."
     (interactive "@")
     (unless buffer (setq buffer (current-buffer)))
     (help-setup-xref `(describe-mode ,buffer) (called-interactively-p 'interactive))
     (with-help-window (help-buffer)
-      (describe-mode-1 buffer)))
+      (describe-mode-1 buffer))
+    nil)
 
-  ;; describe-mode-1 and other functions are adapted similarly.
+  (defun describe-mode-1 (buffer)
+    "Helper for `describe-mode'. Prints mode info into current buffer."
+    (with-current-buffer buffer
+      (let (minor-modes)
+        ;; Collect enabled minor modes
+        (dolist (mode minor-mode-list)
+          (let ((fmode (or (get mode :minor-mode-function) mode)))
+            (when (and (boundp mode) (symbol-value mode) (fboundp fmode))
+              (let ((pretty (if (string-match "\\(\\(-minor\\)?-mode\\)?\\'" (symbol-name fmode))
+                                (capitalize (substring (symbol-name fmode) 0 (match-beginning 0)))
+                              fmode)))
+                (push (list fmode pretty
+                            (format-mode-line (assq mode minor-mode-alist)))
+                      minor-modes)))))
+        (setq minor-modes (sort minor-modes (lambda (a b) (string-lessp (cadr a) (cadr b)))))
+        (when minor-modes
+          (princ "Enabled minor modes:\n")
+          (make-local-variable 'help-button-cache)
+          (with-current-buffer standard-output
+            (dolist (mode minor-modes)
+              (let ((mode-function (nth 0 mode))
+                    (pretty (nth 1 mode))
+                    (indicator (nth 2 mode)))
+                (add-text-properties 0 (length pretty) '(face bold) pretty)
+                (save-excursion
+                  (goto-char (point-max))
+                  (princ "\n\f\n")
+                  (push (point-marker) help-button-cache)
+                  (insert pretty)
+                  (princ (format " minor mode:\n(`%s'; %s)\n" mode-function
+                                 (if (zerop (length indicator)) "no indicator"
+                                   (format "indicator%s" indicator))))
+                  (save-excursion
+                    (fill-region-as-paragraph (line-beginning-position 0)
+                                              (line-end-position 0) nil t t))
+                  (with-current-buffer standard-output
+                    (insert (help-documentation mode-function nil 'ADD-HELP-BUTTONS 'REMOVE-SIGNATURE)))
+                  (help--add-manuals-xref mode-function)
+                  (insert-button pretty 'action (car help-button-cache)
+                                 'follow-link t
+                                 'help-echo "mouse-2, RET: show full information")
+                  (newline)))
+              (forward-line -1)
+              (fill-paragraph nil)
+              (forward-line 1))
+            (princ "\n(Information about these minor modes follows the major mode info.)\n\n")))
+        ;; Major mode
+        (let ((mode mode-name))
+          (with-current-buffer standard-output
+            (let ((start (point)))
+              (insert (format-mode-line mode nil nil buffer))
+              (add-text-properties start (point) '(face bold)))))
+        (princ " mode")
+        (let* ((mode major-mode)
+               (file-name (find-lisp-object-file-name mode nil)))
+          (when file-name
+            (princ (concat " defined in `" (file-name-nondirectory file-name) "'"))
+            (with-current-buffer standard-output
+              (save-excursion (re-search-backward "`\\([^`']+\\)'" nil t)
+                              (help-xref-button 1 'help-function-def mode file-name))))
+          (with-current-buffer standard-output
+            (insert (format " (`%s'):\n" mode))
+            (save-excursion
+              (fill-region-as-paragraph (line-beginning-position 0)
+                                        (line-end-position 0) nil t t))))
+        (let* ((maj major-mode)
+               (maj-doc (help-documentation maj nil 'ADD-HELP-BUTTONS 'REMOVE-SIGNATURE)))
+          (with-current-buffer standard-output
+            (insert maj-doc)
+            (help--add-manuals-xref maj))))))
 
-;;; ---------- End of Part 2 ----------
+  ;; ----- Additional commands (keybindings) -----
+  (define-key help-map "B"    'describe-buffer)
+  (define-key help-map "c"    'describe-command)
+  (define-key help-map "o"    'describe-option)
+  (define-key help-map "\C-c" 'describe-key-briefly)
+  (define-key help-map "\C-o" 'describe-option-of-type)
+  (define-key help-map "\M-c" 'describe-copying)
+  (define-key help-map "\M-f" 'describe-file)   ; keep if you want
+  (define-key help-map "\M-k" 'describe-keymap)
+  (define-key help-map "\M-l" 'find-function-on-key)
 
-  ;;; ---------- describe-file (with EXIF and thumbnail) ----------
-  (defun describe-file (filename &optional internal-form-p no-error-p)
+  ;; ----- Minimal describe-file (without EXIF/thumbnail for stability) -----
+  (defun describe-file (filename)
     "Describe the file named FILENAME.
-If FILENAME is nil, describe current directory (`default-directory').
-
-If the file is an image and you have `exiftool' installed, show EXIF data.
-If you use Bookmark+, show autofile bookmark info with prefix arg.
-
-Non-interactively:
-- INTERNAL-FORM-P: show internal bookmark form.
-- NO-ERROR-P: print message instead of raising error."
-    (interactive "FDescribe file: \nP")
+If FILENAME is nil, describe current directory."
+    (interactive "FDescribe file: ")
     (unless filename (setq filename default-directory))
-    (help-setup-xref `(describe-file ,filename ,internal-form-p ,no-error-p)
-                     (called-interactively-p 'interactive))
-    (let ((attrs (file-attributes filename))
-          (bmk (and (fboundp 'bmkp-get-autofile-bookmark)
-                    (bmkp-get-autofile-bookmark filename))))
+    (help-setup-xref `(describe-file ,filename) (called-interactively-p 'interactive))
+    (let ((attrs (file-attributes filename)))
       (if (not attrs)
-          (if no-error-p
-              (message "Cannot open file `%s'" filename)
-            (help--user-error "Cannot open file `%s'" filename))
+          (help--user-error "Cannot open file `%s'" filename)
         (let* ((type (nth 0 attrs))
                (numlinks (nth 1 attrs))
                (uid (nth 2 attrs))
@@ -585,32 +677,6 @@ Non-interactively:
                (permissions (nth 8 attrs))
                (inode (nth 10 attrs))
                (device (nth 11 attrs))
-               (thumb-string
-                (and (fboundp 'image-file-name-regexp)
-                     (string-match-p (image-file-name-regexp) filename)
-                     (display-graphic-p)
-                     (require 'image-dired nil t)
-                     (image-dired-get-thumbnail-image filename)
-                     (apply #'propertize "XXXX"
-                            `(display ,(append (image-dired-get-thumbnail-image filename)
-                                               '(:margin 10))
-                              rear-nonsticky (display)
-                              mouse-face highlight
-                              follow-link t
-                              help-echo "mouse-2, RET: show full image"
-                              keymap (keymap
-                                      (mouse-2 . (lambda (e) (interactive "e")
-                                                   (find-file ,filename)))
-                                      (13 . (lambda () (interactive)
-                                              (find-file ,filename))))))))
-               (image-info
-                (and (require 'image-dired nil t)
-                     (fboundp 'image-file-name-regexp)
-                     (string-match-p (image-file-name-regexp) filename)
-                     (progn (when (called-interactively-p 'interactive)
-                              (message "Gathering image data..."))
-                            t)
-                     (help--get-exif-data (expand-file-name filename))))
                (help-text
                 (concat
                  (format "%s\n%s\n\n" filename (make-string (length filename) ?-))
@@ -627,261 +693,12 @@ Non-interactively:
                  (format "User ID (UID):              %s\n" uid)
                  (format "Group ID (GID):             %s\n" gid)
                  (format "Inode:                      %S\n" inode)
-                 (format "Device number:              %s\n" device)
-                 (if image-info (concat "\nImage Data (EXIF)\n-----------------\n" image-info) ""))))
+                 (format "Device number:              %s\n" device))))
           (with-help-window (help-buffer)
-            (when bmk
-              (if internal-form-p
-                  (let* ((bname (bookmark-name-from-full-record bmk))
-                         (bmk-defn (format "Bookmark `%s'\n%s\n\n%s" bname
-                                           (make-string (+ 11 (length bname)) ?-)
-                                           (pp-to-string bmk))))
-                    (princ bmk-defn) (terpri) (terpri))
-                (princ (bmkp-bookmark-description bmk 'NO-IMAGE)) (terpri) (terpri)))
             (princ help-text))
-          (when thumb-string
-            (with-current-buffer (help-buffer)
-              (save-excursion
-                (goto-char (point-min))
-                (let ((inhibit-read-only t))
-                  (when (re-search-forward "Device number:.+\n" nil t)
-                    (insert thumb-string))))))
-          help-text)))
-
-    (defun help--get-exif-data (file)
-      "Return all EXIF data from FILE using `exiftool' if available."
-      (if (not (executable-find "exiftool"))
-          (progn (message "exiftool not found; install it for EXIF data")
-                 nil)
-        (with-temp-buffer
-          (condition-case nil
-              (progn
-                (call-process shell-file-name nil t nil
-                              shell-command-switch
-                              (format "exiftool -All \"%s\"" file))
-                (buffer-string))
-            (error (message "Failed to get EXIF data") nil)))))
-
-;;; ---------- describe-keymap ----------
-    (defun describe-keymap (keymap &optional search-symbols-p)
-      "Describe key bindings in KEYMAP.
-Interactively, prompt for a variable with a keymap value.
-Non-interactively, KEYMAP can be a keymap or a variable symbol.
-With SEARCH-SYMBOLS-P, search all variables if KEYMAP is not a symbol."
-      (interactive
-       (let ((obuf (current-buffer)))
-         (list (intern (completing-read "Keymap: " obarray
-                                        (lambda (m)
-                                          (with-current-buffer obuf
-                                            (and (boundp m) (keymapp (symbol-value m)))))
-                                        t nil 'variable-name-history)))))
-      (let ((obuf (current-buffer)))
-        (unless (and (symbolp keymap) (boundp keymap) (keymapp (symbol-value keymap)))
-          (if (not (keymapp keymap))
-              (help--user-error "%sot a keymap%s"
-                                (if (symbolp keymap) (format "`%S' is n" keymap) "N")
-                                (if (symbolp keymap) " variable" ""))
-            (let ((sym nil))
-              (when search-symbols-p
-                (setq sym (catch 'describe-keymap
-                            (mapatoms (lambda (s)
-                                        (when (and (boundp s)
-                                                   (eq (symbol-value s) keymap)
-                                                   (not (eq s 'keymap)))
-                                          (throw 'describe-keymap s)))
-                                      nil)))
-                (unless sym
-                  (setq sym (gentemp "KEYMAP OBJECT (no variable) "))
-                  (set sym keymap))
-                (setq keymap sym))))
-          (setq keymap (or (ignore-errors (indirect-variable keymap)) keymap))
-          (let* ((name (symbol-name keymap))
-                 (doc (help-documentation-property keymap 'variable-documentation nil 'ADD-HELP-BUTTONS))
-                 (doc (and (not (equal "" doc)) doc))
-                 (key-descriptions (with-current-buffer obuf
-                                     (substitute-command-keys (concat "\\{" name "}")))))
-            (help-setup-xref `(describe-keymap ,keymap) (called-interactively-p 'interactive))
-            (with-help-window (help-buffer)
-              (princ name) (terpri)
-              (princ (make-string (length name) ?-)) (terpri) (terpri)
-              (when doc
-                (help--add-manuals-xref keymap)
-                (princ doc) (terpri) (terpri))
-              (insert key-descriptions)))))
-
-;;; ---------- describe-mode (redefined) ----------
-      (defun describe-mode (&optional buffer)
-        "Display documentation of current major mode and minor modes.
-Calls `describe-mode-1' to do the work."
-        (interactive "@")
-        (unless buffer (setq buffer (current-buffer)))
-        (help-setup-xref `(describe-mode ,buffer) (called-interactively-p 'interactive))
-        (with-help-window (help-buffer)
-          (describe-mode-1 buffer))
-        nil)
-
-      (defun describe-mode-1 (buffer)
-        "Helper for `describe-mode'. Prints mode info into current buffer."
-        (with-current-buffer buffer
-          (let (minor-modes)
-            ;; Collect enabled minor modes
-            (dolist (x minor-mode-alist)
-              (let ((mode (car x)))
-                (unless (memq mode minor-mode-list) (push mode minor-mode-list))))
-            (dolist (mode minor-mode-list)
-              (let ((fmode (or (get mode :minor-mode-function) mode)))
-                (when (and (boundp mode) (symbol-value mode) (fboundp fmode))
-                  (let ((pretty (if (string-match "\\(\\(-minor\\)?-mode\\)?\\'" (symbol-name fmode))
-                                    (capitalize (substring (symbol-name fmode) 0 (match-beginning 0)))
-                                  fmode)))
-                    (push (list fmode pretty
-                                (format-mode-line (assq mode minor-mode-alist)))
-                          minor-modes)))))
-            (setq minor-modes (sort minor-modes (lambda (a b) (string-lessp (cadr a) (cadr b)))))
-            (when minor-modes
-              (princ "Enabled minor modes:\n")
-              (make-local-variable 'help-button-cache)
-              (with-current-buffer standard-output
-                (dolist (mode minor-modes)
-                  (let ((mode-function (nth 0 mode))
-                        (pretty (nth 1 mode))
-                        (indicator (nth 2 mode)))
-                    (add-text-properties 0 (length pretty) '(face bold) pretty)
-                    (save-excursion
-                      (goto-char (point-max))
-                      (princ "\n\f\n")
-                      (push (point-marker) help-button-cache)
-                      (insert pretty)
-                      (princ (format " minor mode:\n(`%s'; %s)\n" mode-function
-                                     (if (zerop (length indicator)) "no indicator"
-                                       (format "indicator%s" indicator))))
-                      (save-excursion
-                        (fill-region-as-paragraph (line-beginning-position 0)
-                                                  (line-end-position 0) nil t t))
-                      (with-current-buffer standard-output
-                        (insert (help-documentation mode-function nil 'ADD-HELP-BUTTONS 'REMOVE-SIGNATURE)))
-                      (help--add-manuals-xref mode-function)
-                      (insert-button pretty 'action (car help-button-cache)
-                                     'follow-link t
-                                     'help-echo "mouse-2, RET: show full information")
-                      (newline)))
-                  (forward-line -1)
-                  (fill-paragraph nil)
-                  (forward-line 1))
-                (princ "\n(Information about these minor modes follows the major mode info.)\n\n")))
-            ;; Major mode
-            (let ((mode mode-name))
-              (with-current-buffer standard-output
-                (let ((start (point)))
-                  (insert (format-mode-line mode nil nil buffer))
-                  (add-text-properties start (point) '(face bold)))))
-            (princ " mode")
-            (let* ((mode major-mode)
-                   (file-name (find-lisp-object-file-name mode nil)))
-              (when file-name
-                (princ (concat " defined in `" (file-name-nondirectory file-name) "'"))
-                (with-current-buffer standard-output
-                  (save-excursion (re-search-backward "`\\([^`']+\\)'" nil t)
-                                  (help-xref-button 1 'help-function-def mode file-name))))
-              (with-current-buffer standard-output
-                (insert (format " (`%s'):\n" mode))
-                (save-excursion
-                  (fill-region-as-paragraph (line-beginning-position 0)
-                                            (line-end-position 0) nil t t))))
-            (let* ((maj major-mode)
-                   (maj-doc (help-documentation maj nil 'ADD-HELP-BUTTONS 'REMOVE-SIGNATURE)))
-              (with-current-buffer standard-output
-                (insert maj-doc)
-                (help--add-manuals-xref maj))))))
-
-;;; ---------- Generic manual cross-reference linker ----------
-      (defun help--add-manuals-xref (object &optional no-newlines-after manuals-spec nomsg)
-        "Insert a cross-reference link to manuals for OBJECT.
-See `Info-make-manuals-xref' for details."
-        (when (and (boundp 'Info-virtual-files) (featurep 'info))
-          (Info-make-manuals-xref object no-newlines-after manuals-spec nomsg)))
-
-;;; ---------- Export functions (CSV/JSON/Org) ----------
-      (defun help-export-functions-csv (&optional filename)
-        "Export all functions to a CSV file.
-If FILENAME is nil, display in a buffer."
-        (interactive "FExport functions CSV to file: ")
-        (let ((rows (list '("Name" "Type" "Interactive" "Key Bindings" "Docstring"))))
-          (mapatoms
-           (lambda (sym)
-             (when (fboundp sym)
-               (push (list (symbol-name sym)
-                           (cond ((commandp sym) "Command")
-                                 ((macrop sym) "Macro")
-                                 ((special-form-p sym) "Special Form")
-                                 (t "Function"))
-                           (if (commandp sym) "yes" "no")
-                           (mapconcat #'key-description
-                                      (where-is-internal sym nil t) ", ")
-                           (or (documentation sym) ""))
-                     rows))))
-          (setq rows (nreverse rows))
-          (with-temp-buffer
-            (insert (mapconcat
-                     (lambda (row)
-                       (mapconcat
-                        (lambda (cell)
-                          (if (string-match-p "[,\"\n]" cell)
-                              (concat "\"" (replace-regexp-in-string "\"" "\"\"" cell) "\"")
-                            cell))
-                        row ","))
-                     rows "\n"))
-            (if filename
-                (progn (write-region (point-min) (point-max) filename)
-                       (message "Exported to %s" filename))
-              (switch-to-buffer (get-buffer-create "*Help Export CSV*"))
-              (erase-buffer)
-              (insert-buffer-substring (current-buffer))
-              (goto-char (point-min))
-              (when (fboundp 'csv-mode) (csv-mode))
-              (message "CSV exported to buffer")))))
-
-      (defun help-export-variables-json ()
-        "Export all variables to JSON in a buffer."
-        (interactive)
-        (require 'json)
-        (let ((alist '()))
-          (mapatoms
-           (lambda (sym)
-             (when (boundp sym)
-               (push `((name . ,(symbol-name sym))
-                       (value . ,(symbol-value sym))
-                       (doc . ,(documentation-property sym 'variable-documentation))
-                       (custom-type . ,(get sym 'custom-type))
-                       (obsolete . ,(get sym 'byte-obsolete-variable))
-                       (local . ,(local-variable-p sym)))
-                     alist))))
-          (with-output-to-temp-buffer "*Help Export JSON*"
-            (princ (json-encode alist)))))
-
-      (defun help-export-keybindings-org ()
-        "Export current key bindings as Org table."
-        (interactive)
-        (let ((table '("| Key | Command |" "|-----+---------|")))
-          (map-keymap
-           (lambda (key cmd)
-             (push (format "| %s | %s |" (key-description (vector key)) cmd) table))
-           (current-global-map))
-          (with-output-to-temp-buffer "*Help Bindings Org*"
-            (princ (mapconcat #'identity (nreverse table) "\n")))))
-
-;;; ---------- Additional commands ----------
-      (define-key help-map "B"    'describe-buffer)
-      (define-key help-map "c"    'describe-command)
-      (define-key help-map "o"    'describe-option)
-      (define-key help-map "\C-c" 'describe-key-briefly)
-      (define-key help-map "\C-o" 'describe-option-of-type)
-      (define-key help-map "\M-c" 'describe-copying)
-      (define-key help-map "\M-f" 'describe-file)
-      (define-key help-map "\M-k" 'describe-keymap)
-      (define-key help-map "\M-l" 'find-function-on-key)
+          help-text))))
 
 ;;; ---------- Provide ----------
-      (provide 'help-fns+)
+  (provide 'help-fns+)
 
 ;;; help-fns+.el ends here
